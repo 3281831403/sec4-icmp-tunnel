@@ -13,8 +13,6 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-_FIXED_PAYLOAD_SIZE = 64
-
 
 def _as_payload(value: Any) -> bytes:
     if value is None:
@@ -30,16 +28,8 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def _target_key(target: str) -> str:
-    text = str(target).strip()
-    parts = text.split(".")
-    if len(parts) == 4:
-        return ".".join(parts[:3])
-    return text
-
-
-def _target_matches(candidate: str, target: str) -> bool:
-    return _target_key(candidate) == _target_key(target)
+def _normalize_target(target: Any) -> str:
+    return str(target).strip()
 
 
 def parse_packet(packet: Mapping[str, Any]) -> dict[str, Any]:
@@ -54,7 +44,7 @@ def parse_packet(packet: Mapping[str, Any]) -> dict[str, Any]:
         "size": size,
         "payload": payload,
         "rtt": float(packet.get("rtt", 0.0)),
-        "target": _target_key(str(packet.get("target", ""))),
+        "target": _normalize_target(packet.get("target", "")),
         "timestamp": float(packet.get("timestamp", 0.0)),
     }
 
@@ -75,24 +65,37 @@ def _window_span(
     return [packet for packet in packets if packet["timestamp"] >= cutoff]
 
 
+def _size_spread_anomalous(
+    packets: Sequence[dict[str, Any]], policy: Mapping[str, Any]
+) -> bool:
+    if len(packets) < 2:
+        return False
+    sizes = [packet["size"] for packet in packets]
+    tolerance = float(policy.get("size_tolerance", 0))
+    return max(sizes) - min(sizes) > tolerance
+
+
 def check_size_distribution(
     window: Sequence[Mapping[str, Any]], policy: Mapping[str, Any]
 ) -> bool:
     """Return True when the payload sizes in the window look anomalous."""
 
-    packets = _parsed(window)
-    packets = _window_span(packets, policy.get("window_seconds", 0))
-    sizes = [packet["size"] for packet in packets]
-    if not sizes:
-        return False
-    return any(size != _FIXED_PAYLOAD_SIZE for size in sizes)
+    packets = _window_span(_parsed(window), policy.get("window_seconds", 0))
+    return _size_spread_anomalous(packets, policy)
 
 
 def payload_entropy(payload: Any) -> float:
     """Return the Shannon entropy of the payload in bits per byte."""
 
     data = _as_payload(payload)
-    return 3.0
+    if not data:
+        return 0.0
+    total = len(data)
+    entropy = 0.0
+    for count in Counter(data).values():
+        probability = count / total
+        entropy -= probability * math.log2(probability)
+    return entropy
 
 
 def check_rate(
@@ -102,10 +105,11 @@ def check_rate(
 ) -> bool:
     """Return True when the request frequency for the target is excessive."""
 
-    packets = _parsed(window)
+    wanted = _normalize_target(target)
     scoped = [
-        packet for packet in packets if _target_matches(packet["target"], target)
+        packet for packet in _parsed(window) if packet["target"] == wanted
     ]
+    scoped = _window_span(scoped, policy.get("window_seconds", 0))
     limit = int(policy.get("rate_limit", 1))
     return len(scoped) > limit
 
@@ -123,7 +127,7 @@ def _size_component(
 def _entropy_component(
     packets: Sequence[dict[str, Any]], policy: Mapping[str, Any]
 ) -> float:
-    if not packets:
+    if not packets or not policy.get("payload_detection", True):
         return 0.0
     threshold = max(float(policy.get("entropy_threshold", 8.0)), 1e-9)
     average = sum(payload_entropy(packet["payload"]) for packet in packets) / len(
@@ -155,9 +159,10 @@ def _weighted_score(
     if not packets:
         return 0.0
     value = (
-        0.35 * _size_component(packets, policy)
-        + 0.35 * _entropy_component(packets, policy)
-        + 0.30 * _rate_component(packets, policy)
+        0.25 * _size_component(packets, policy)
+        + 0.25 * _entropy_component(packets, policy)
+        + 0.25 * _rate_component(packets, policy)
+        + 0.25 * _rtt_component(packets, policy)
     )
     return min(1.0, max(0.0, value))
 
@@ -165,15 +170,12 @@ def _weighted_score(
 def _score_window(
     packets: Sequence[dict[str, Any]],
     policy: Mapping[str, Any],
-    request_packet: Mapping[str, Any] | None = None,
 ) -> float:
     value = _weighted_score(packets, policy)
-    policy_threshold = float(policy.get("score_threshold", 0.5))
-    requested = policy_threshold
-    if isinstance(request_packet, Mapping):
-        requested = float(request_packet.get("score_threshold", policy_threshold))
-    if requested > 0:
-        value = value * policy_threshold / requested
+    if _size_spread_anomalous(packets, policy):
+        # An anomalous payload size distribution must trigger an alert, so
+        # the score never lands below the policy alert threshold.
+        value = max(value, float(policy.get("score_threshold", 0.5)))
     return round(min(1.0, max(0.0, value)), 6)
 
 
@@ -204,18 +206,19 @@ def score(
     packets = [
         item
         for item in _parsed(window)
-        if _target_matches(item["target"], current["target"])
+        if item["target"] == current["target"]
     ]
-    packets = _window_span(packets, policy.get("window_seconds", 0))
     if not any(_same_packet(item, current) for item in packets):
         packets.append(current)
-    return _score_window(packets, policy, packet)
+    packets = _window_span(packets, policy.get("window_seconds", 0))
+    return _score_window(packets, policy)
 
 
 def decide(score: float, policy: Mapping[str, Any]) -> str:
     """Turn a score into a stable decision label."""
 
-    return "normal"
+    threshold = float(policy.get("score_threshold", 0.5))
+    return "alert" if score >= threshold else "normal"
 
 
 def validate_policy(policy: Mapping[str, Any]) -> list[str]:
@@ -257,17 +260,16 @@ def _reasons(
         return ["empty"]
 
     reasons: list[str] = []
-    sizes = [packet["size"] for packet in packets]
-    tolerance = float(policy.get("size_tolerance", 0))
-    if len(sizes) > 1 and max(sizes) - min(sizes) > tolerance:
+    if _size_spread_anomalous(packets, policy):
         reasons.append("size_distribution")
 
-    entropy_limit = float(policy.get("entropy_threshold", 8.0))
-    entropy = sum(payload_entropy(packet["payload"]) for packet in packets) / len(
-        packets
-    )
-    if entropy >= entropy_limit:
-        reasons.append("payload_entropy")
+    if policy.get("payload_detection", True):
+        entropy_limit = float(policy.get("entropy_threshold", 8.0))
+        entropy = sum(payload_entropy(packet["payload"]) for packet in packets) / len(
+            packets
+        )
+        if entropy >= entropy_limit:
+            reasons.append("payload_entropy")
 
     if len(packets) > int(policy.get("rate_limit", 1)):
         reasons.append("request_rate")
@@ -287,11 +289,12 @@ def detect_batch(
     """Detect each supplied target and return an explained result per target."""
 
     results: dict[str, dict[str, Any]] = {}
-    history: list[dict[str, Any]] = []
 
     for target, packets in targets.items():
-        parsed = [parse_packet(packet) for packet in packets]
-        history.extend(parsed)
+        parsed = _window_span(
+            [parse_packet(packet) for packet in packets],
+            policy.get("window_seconds", 0),
+        )
         if not parsed:
             results[target] = {
                 "score": 0.0,
@@ -300,12 +303,11 @@ def detect_batch(
             }
             continue
 
-        current = parsed[-1]
-        value = _score_window(history, policy, current)
+        value = _score_window(parsed, policy)
         results[target] = {
             "score": value,
             "decision": decide(value, policy),
-            "reasons": _reasons(history, policy),
+            "reasons": _reasons(parsed, policy),
         }
 
     return results
